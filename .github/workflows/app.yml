@@ -112,7 +112,8 @@ jobs:
           strip() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$1"; }
           tokens=""
           if [ -f .ci.log ]; then
-            tokens+=$(strip .ci.log | grep -Eo 'PBT_REPLAY=tpbt1_[A-Za-z0-9_-]+ .*' || true)$'\n'
+            # bun's `::error` annotation repeats the line with the stack URL-encoded after %0A: cut it.
+            tokens+=$(strip .ci.log | grep -Eo 'PBT_REPLAY=tpbt1_[A-Za-z0-9_-]+ .*' | sed 's/%0A.*//' || true)$'\n'
             tokens+=$(strip .ci.log | grep -Eo 'replay: tear test .*--replay tpbt1_[A-Za-z0-9_-]+' | sed 's/^replay: //' || true)$'\n'
           fi
           if [ -f .tear-report.json ]; then

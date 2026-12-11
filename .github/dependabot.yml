@@ -1,0 +1,10 @@
+# Only this repo gets action bumps. Callers pick them up by moving their pinned SHA.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']

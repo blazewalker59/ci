@@ -1,0 +1,13 @@
+{
+  "name": "ci-fixture-planted-bug",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "ci": "bun test src; p=$?; tear test src/model/*.tear.ts --seeds 1..2 --runs 25; m=$?; exit $((p || m))"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "0.3.1",
+    "@types/bun": "1.4.5"
+  }
+}

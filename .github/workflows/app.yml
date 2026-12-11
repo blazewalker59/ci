@@ -1,0 +1,270 @@
+name: app
+
+# Reusable CI for the apps: one job running `bun run ci`, then (on main) deploy
+# the tested dist/; or, in nightly mode, a deep tear run with fresh seeds.
+# Callers pin this file by commit SHA. See README.md for the caller snippet,
+# the inputs and the `bun run ci` script contract.
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: gate (PR/push) or nightly
+        type: string
+        default: gate
+      deploy:
+        description: Deploy dist/ after a green gate on main (and check the deploy token nightly)
+        type: boolean
+        default: false
+      health-url:
+        description: Production /health polled after deploy ('' = run `bun run smoke` if present)
+        type: string
+        default: ''
+      environment:
+        description: GitHub environment holding the deploy secrets ('' = none, for private repos on the free plan)
+        type: string
+        default: production
+      working-directory:
+        description: Directory of the app's package.json, relative to the repo root
+        type: string
+        default: .
+      shards:
+        description: TEMPORARY (dreamteam only, until its suite is slimmed). 1 = single job. 2-4 = `ci:static` once plus `test -- --shard=i/n` per shard.
+        type: number
+        default: 1
+      tear-time:
+        description: Nightly model-test time budget, exported as TEAR_TIME for the `nightly` script
+        type: string
+        default: 10m
+      self-test:
+        description: Internal, for this repo's fixture only. Skips `wrangler whoami` and `migrate:remote`.
+        type: boolean
+        default: false
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: false
+      CLOUDFLARE_ACCOUNT_ID:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CI: 'true'
+  FORCE_COLOR: '1'
+
+jobs:
+  ci:
+    name: ${{ matrix.shard == 0 && 'CI' || format('CI shard {0}/{1}', matrix.shard, inputs.shards) }}
+    if: inputs.mode == 'gate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: true
+      matrix:
+        # Leg 0 is the whole `bun run ci` (or `ci:static` when sharded); legs 1..n are test shards.
+        shard: ${{ fromJSON(inputs.shards == 4 && '[0,1,2,3,4]' || inputs.shards == 3 && '[0,1,2,3]' || inputs.shards == 2 && '[0,1,2]' || '[0]') }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      PBT_SEED: '1' # gate is reproducible: a red PR is the PR's fault; nightly explores
+      SHARD: ${{ matrix.shard }}
+      SHARDS: ${{ inputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: ${{ inputs.working-directory }}/package.json # "packageManager": "bun@x.y.z"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ inputs.working-directory }}/.node-version
+      - name: Restore Bun install cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles(format('{0}/bun.lock', inputs.working-directory)) }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Restore tool caches (prettier, eslint, tsbuildinfo)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ inputs.working-directory }}/node_modules/.cache
+          key: tools-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles(format('{0}/bun.lock', inputs.working-directory)) }}-${{ github.sha }}
+          restore-keys: tools-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles(format('{0}/bun.lock', inputs.working-directory)) }}-
+      - run: bun install --frozen-lockfile
+      - name: bun run ci
+        run: |
+          if [ "$SHARDS" -le 1 ]; then set -- ci
+          elif [ "$SHARD" = 0 ]; then set -- ci:static
+          else set -- test -- "--shard=$SHARD/$SHARDS"; fi
+          echo "bun run $*"
+          bun run "$@" 2>&1 | tee .ci.log
+      - name: tear replay tokens
+        if: failure()
+        env:
+          TITLE: tear failures
+          ARTIFACT: ${{ matrix.shard == 0 && 'tear-failures' || format('tear-failures-shard-{0}', matrix.shard) }}
+          WD: ${{ inputs.working-directory }}
+        run: &summary |
+          strip() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$1"; }
+          tokens=""
+          if [ -f .ci.log ]; then
+            tokens+=$(strip .ci.log | grep -Eo 'PBT_REPLAY=tpbt1_[A-Za-z0-9_-]+ .*' || true)$'\n'
+            tokens+=$(strip .ci.log | grep -Eo 'replay: tear test .*--replay tpbt1_[A-Za-z0-9_-]+' | sed 's/^replay: //' || true)$'\n'
+          fi
+          if [ -f .tear-report.json ]; then
+            tokens+=$(jq -r '.. | objects | select(has("testId") and has("failures")) | .testId as $id | (.target | tostring) as $t
+              | .failures[] | "tear test \($t) --test \($id) --replay \(.replayToken)"' .tear-report.json 2>/dev/null || true)$'\n'
+          fi
+          tokens=$(printf '%s' "$tokens" | sed '/^$/d' | sort -u)
+          {
+            echo "## $TITLE"
+            echo
+            if [ -z "$tokens" ]; then
+              echo "No tear replay tokens in the log, so the failure is outside tear: read the step log above."
+            else
+              echo "Reproduce exactly from a checkout of \`${GITHUB_SHA::7}\`, in \`$WD\`:"
+              echo
+              echo '```sh'
+              printf '%s\n' "$tokens"
+              echo '```'
+              echo
+              echo "Fix the code, then pin the regression: \`.example([...])\` on the property, or \`tear pin\` + \`tear export --pins\` for a model failure."
+            fi
+            echo
+            echo "Saved failures (\`.tear-failures/\`), the model report and the full log are in the \`$ARTIFACT\` artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload tear failures
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.shard == 0 && 'tear-failures' || format('tear-failures-shard-{0}', matrix.shard) }}
+          path: |
+            ${{ inputs.working-directory }}/.tear-failures/
+            ${{ inputs.working-directory }}/.tear-report.json
+            ${{ inputs.working-directory }}/.ci.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload dist for deploy
+        if: matrix.shard == 0 && inputs.deploy && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: ${{ inputs.working-directory }}/dist/
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy
+    needs: ci
+    if: inputs.mode == 'gate' && inputs.deploy && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ inputs.environment }} # '' = no environment (verified by this repo's self-test)
+    concurrency:
+      group: deploy-${{ github.repository }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      HEALTH_URL: ${{ inputs.health-url }}
+      SELF_TEST: ${{ inputs.self-test }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: ${{ inputs.working-directory }}/package.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles(format('{0}/bun.lock', inputs.working-directory)) }}
+          restore-keys: bun-${{ runner.os }}-
+      - run: bun install --frozen-lockfile # wrangler, pinned by bun.lock
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: ${{ inputs.working-directory }}/dist/
+      - name: Check deploy credentials
+        if: ${{ !inputs.self-test }}
+        run: bunx wrangler whoami
+      - name: Apply D1 migrations (schema before code)
+        run: |
+          if ! jq -e '.scripts["migrate:remote"]' package.json > /dev/null; then echo "no migrate:remote script; skipping"
+          elif [ "$SELF_TEST" = true ]; then echo "self-test: skipping migrate:remote"
+          else bun run migrate:remote; fi
+      - name: Deploy the tested dist/
+        run: bun run deploy:dist
+      - name: Smoke /health
+        run: |
+          if [ -n "$HEALTH_URL" ]; then curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "$HEALTH_URL"
+          elif jq -e '.scripts.smoke' package.json > /dev/null; then bun run smoke
+          else echo "::warning::no health check configured (set health-url or a smoke script)"; fi
+
+  nightly:
+    name: Nightly (deep tear run)
+    if: inputs.mode == 'nightly'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      PBT_PROFILE: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: ${{ inputs.working-directory }}/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ inputs.working-directory }}/.node-version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles(format('{0}/bun.lock', inputs.working-directory)) }}
+          restore-keys: bun-${{ runner.os }}-
+      - run: bun install --frozen-lockfile
+      - name: bun run nightly
+        env:
+          TEAR_TIME: ${{ inputs.tear-time }}
+        run: bun run nightly 2>&1 | tee .ci.log
+      - name: tear replay tokens
+        if: failure()
+        env:
+          TITLE: Nightly tear failures (fresh seeds)
+          ARTIFACT: tear-nightly
+          WD: ${{ inputs.working-directory }}
+        run: *summary
+      - name: Upload tear report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tear-nightly
+          path: |
+            ${{ inputs.working-directory }}/.tear-failures/
+            ${{ inputs.working-directory }}/.tear-report.json
+            ${{ inputs.working-directory }}/.ci.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Deploy token still valid
+        # Runs even when the tear run failed, so an expiring token is caught before a deploy hits it.
+        if: ${{ !cancelled() && inputs.deploy && !inputs.self-test }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bunx wrangler whoami

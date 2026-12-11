@@ -1,0 +1,58 @@
+name: self-test
+
+# Calls app.yml from this commit against the fixtures, so every change to the
+# reusable workflow is proven end to end before callers move their pin.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      planted-bug:
+        description: Also run fixtures/planted-bug (expected to FAIL) to check the tear summary and artifact
+        type: boolean
+        default: false
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    # On a push to main this also runs the deploy job (self-test mode: no Cloudflare)
+    # with environment '' to prove an empty name means "no environment".
+    uses: ./.github/workflows/app.yml
+    with:
+      mode: gate
+      deploy: true
+      self-test: true
+      environment: ''
+      working-directory: fixtures/app
+
+  gate-sharded:
+    # The temporary `shards` escape hatch: ci:static once plus 2 test shards.
+    uses: ./.github/workflows/app.yml
+    with:
+      mode: gate
+      shards: 2
+      working-directory: fixtures/app
+
+  nightly:
+    uses: ./.github/workflows/app.yml
+    with:
+      mode: nightly
+      deploy: true
+      self-test: true
+      tear-time: 20s
+      working-directory: fixtures/app
+
+  planted-bug:
+    if: github.event_name == 'workflow_dispatch' && inputs.planted-bug
+    uses: ./.github/workflows/app.yml
+    with:
+      mode: gate
+      working-directory: fixtures/planted-bug

@@ -1,0 +1,25 @@
+{
+  "name": "ci-fixture-app",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "fmt:check": "prettier --check --cache --log-level warn .",
+    "lint": "echo 'fixture: lint placeholder (real apps run eslint --max-warnings 0)'",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test src",
+    "test:model": "tear test src/model/*.tear.ts --seeds 1..2 --runs 25",
+    "build": "bun build src/index.ts --outdir dist --target bun",
+    "ci": "bun run fmt:check && bun run lint && bun run typecheck && bun run test && bun run test:model && bun run build",
+    "ci:static": "bun run fmt:check && bun run lint && bun run typecheck && bun run test:model && bun run build",
+    "nightly": "PBT_PROFILE=nightly bun run test && tear test src/model/*.tear.ts --time ${TEAR_TIME:-1m} --runs 1000000 --schedule pct --keep-going --json --out .tear-report.json",
+    "deploy:dist": "echo \"fixture: would deploy $(ls dist)\"",
+    "smoke": "echo 'fixture: smoke ok'"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "0.3.1",
+    "@types/bun": "1.4.5",
+    "prettier": "3.10.2",
+    "typescript": "7.0.2"
+  }
+}

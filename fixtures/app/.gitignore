@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.tear-failures/
+.tear-report.json
+.ci.log
